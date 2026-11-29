@@ -299,7 +299,7 @@ export async function startApp(opts: { port?: number; token?: string; claudeDir?
   const rescanTimer = setInterval(rescan, opts.rescanMs ?? 3000);
   let server: Awaited<ReturnType<typeof startEventServer>>;
   try {
-    server = await startEventServer({ port, token, store, staticDir: opts.staticDir ?? defaultStaticDir(), version: opts.version, startedBy: opts.startedBy, onShutdown: opts.onShutdown, usage });
+    server = await startEventServer({ port, token, store, staticDir: opts.staticDir ?? defaultStaticDir(), version: opts.version, startedBy: opts.startedBy, onShutdown: opts.onShutdown, usage, socketPath: opts.configDir !== undefined ? join(opts.configDir, 'tracker.sock') : undefined });
   } catch (err) {
     clearInterval(tick);
     clearInterval(rescanTimer);

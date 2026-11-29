@@ -68,6 +68,32 @@ async function officeDir($: Engine): Promise<string> {
   return `${home ?? ''}/.agent-office`
 }
 
+/** The tracker's Unix socket (tracker.sock in the owner-only office folder), when the file is there. */
+async function trackerSocket($: Engine): Promise<string | undefined> {
+  const sock = `${await officeDir($)}/tracker.sock`
+  return (await $.fs.exists(sock).catch(() => false)) ? sock : undefined
+}
+
+type FetchInit = { method?: string; headers?: Record<string, string>; body?: string }
+
+/**
+ * Every request to the tracker. Over its Unix socket when it has one: no proxy setting applies, a
+ * redirect can't leave it, and no other program on the TCP port can answer. Loopback TCP otherwise
+ * (a tracker from before the socket, a stale socket file, or a host that can't dial one), where the
+ * /hello proof still comes before the token.
+ */
+async function call($: Engine, url: string, init: FetchInit = {}) {
+  const sock = await trackerSocket($)
+  if (sock) {
+    try {
+      return await $.http.fetch(url, { ...init, socketPath: sock })
+    } catch {
+      // fall through to TCP
+    }
+  }
+  return $.http.fetch(url, init)
+}
+
 async function readConfig($: Engine, path: string): Promise<OfficeConfig | null> {
   return $.fs.read(path).then(
     text => (typeof text === 'string' ? parseConfig(text) : null),
@@ -111,8 +137,7 @@ async function bounded<T>($: Engine, work: Promise<T>): Promise<T | 'timeout'> {
  * event") once the token matches. The status, or 'refused' when nothing answered in time.
  */
 async function eventCheck($: Engine, cfg: OfficeConfig): Promise<number | 'refused'> {
-  const sent = $.http
-    .fetch(`http://127.0.0.1:${cfg.port}/event`, {
+  const sent = call($, `http://127.0.0.1:${cfg.port}/event`, {
       method: 'POST',
       headers: { 'X-Agent-Office-Token': cfg.token, 'Content-Type': 'application/json' },
       body: '{}',
@@ -128,8 +153,7 @@ async function eventCheck($: Engine, cfg: OfficeConfig): Promise<number | 'refus
 /** Asks whatever holds the port to prove it knows our token (GET /hello), without sending the token. */
 async function hello($: Engine, cfg: OfficeConfig): Promise<Hello> {
   const nonce = newNonce()
-  const asked = $.http
-    .fetch(`http://127.0.0.1:${cfg.port}/hello?nonce=${nonce}`)
+  const asked = call($, `http://127.0.0.1:${cfg.port}/hello?nonce=${nonce}`)
     .then(r => ({ status: r.status, text: r.text }), () => 'refused' as const)
   const got = await bounded($, asked)
   return classifyHello(got === 'timeout' ? 'refused' : got, await proofFor(cfg.token, nonce))
@@ -137,10 +161,13 @@ async function hello($: Engine, cfg: OfficeConfig): Promise<Hello> {
 
 /**
  * A tracker from before /hello can't prove itself. It is trusted only when tracker.pid names a live
- * process of this user (`kill -0` fails for anyone else's), the one our own launcher started.
+ * process of this user (`kill -0` fails for anyone else's), the one our own launcher started, and
+ * no tracker.sock exists.
  */
 async function ownOlderTracker($: Engine): Promise<boolean> {
   try {
+    // a tracker that made a socket file has /hello: whatever answers without it is not ours
+    if (await trackerSocket($)) return false
     const pid = String(await $.fs.read(`${await officeDir($)}/tracker.pid`)).trim()
     if (!/^\d+$/.test(pid)) return false
     return (await $.process.run(['kill', '-0', pid], { timeoutMs: 2_000 })).exitCode === 0
@@ -165,8 +192,7 @@ async function probe($: Engine, cfg: OfficeConfig): Promise<ProbeResult> {
   if (h === 'refused') return { kind: 'down' }
   if (h === 'wrong') return { kind: 'badToken' }
   if (h === 'missing') return { kind: 'foreign' }
-  const asked = $.http
-    .fetch(`http://127.0.0.1:${cfg.port}/state`, { headers: { 'X-Agent-Office-Token': cfg.token } })
+  const asked = call($, `http://127.0.0.1:${cfg.port}/state`, { headers: { 'X-Agent-Office-Token': cfg.token } })
     .catch(() => 'refused' as const)
   const got = await bounded($, asked)
   if (got === 'refused' || got === 'timeout') {
@@ -199,8 +225,7 @@ async function onTerminal($: Engine): Promise<boolean> {
 
 /** A one-time ticket for the browser link (POST /ticket), or undefined (an older tracker, or no answer). */
 async function ticket($: Engine, cfg: OfficeConfig): Promise<string | undefined> {
-  const sent = $.http
-    .fetch(`http://127.0.0.1:${cfg.port}/ticket`, {
+  const sent = call($, `http://127.0.0.1:${cfg.port}/ticket`, {
       method: 'POST',
       headers: { 'X-Agent-Office-Token': cfg.token },
     })
@@ -214,8 +239,7 @@ async function ticket($: Engine, cfg: OfficeConfig): Promise<string | undefined>
 
 /** POST /shutdown; the HTTP status, or 0 when nothing answered in time. */
 async function shutdown($: Engine, cfg: OfficeConfig): Promise<number> {
-  const sent = $.http
-    .fetch(`http://127.0.0.1:${cfg.port}/shutdown`, {
+  const sent = call($, `http://127.0.0.1:${cfg.port}/shutdown`, {
       method: 'POST',
       headers: { 'X-Agent-Office-Token': cfg.token },
     })
@@ -367,8 +391,7 @@ function stopTimers(): void {
 
 async function fetchSnapshot($: Engine, cfg: OfficeConfig): Promise<Snapshot | null> {
   if ((await trusted($, cfg)) !== 'proven') return null
-  const asked = $.http
-    .fetch(`http://127.0.0.1:${cfg.port}/state`, { headers: { 'X-Agent-Office-Token': cfg.token } })
+  const asked = call($, `http://127.0.0.1:${cfg.port}/state`, { headers: { 'X-Agent-Office-Token': cfg.token } })
     .catch(() => 'refused' as const)
   const got = await bounded($, asked)
   if (got === 'refused' || got === 'timeout' || got.status !== 200) {

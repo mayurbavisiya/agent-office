@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { mkdtempSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { loadWindowState, saveWindowState } from '../src/main/windowState.js';
@@ -36,5 +36,11 @@ describe('windowState', () => {
     expect(s.opacity).toBe(1);
     expect(s.width).toBe(720);
     expect(s.x).toBeUndefined();
+  });
+  it('saves owner-only, and tightens a world-readable file from an older version', () => {
+    const file = join(mkdtempSync(join(tmpdir(), 'ao-win-')), 'window.json');
+    writeFileSync(file, '{}', { mode: 0o644 });
+    saveWindowState(file, loadWindowState(file));
+    expect(statSync(file).mode & 0o077).toBe(0);
   });
 });

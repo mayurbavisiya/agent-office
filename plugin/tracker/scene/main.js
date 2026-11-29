@@ -2338,7 +2338,7 @@ document.addEventListener("keydown", (e) => {
 var delay = 500;
 function connect() {
   const proto = location.protocol === "https:" ? "wss" : "ws";
-  const ws = new WebSocket(`${proto}://${location.host}/ws?token=${encodeURIComponent(token)}`);
+  const ws = /^[A-Za-z0-9._~-]+$/.test(token) ? new WebSocket(`${proto}://${location.host}/ws`, ["agent-office", token]) : new WebSocket(`${proto}://${location.host}/ws?token=${encodeURIComponent(token)}`);
   ws.onopen = () => {
     delay = 500;
     conn.hidden = true;
@@ -2368,7 +2368,7 @@ function connect() {
           sessionStorage.removeItem(KEY);
         } catch {
         }
-        conn.textContent = "Signed out (the office tracker restarted): run /office again for a fresh link.";
+        conn.textContent = "Signed out (the link is over 12 hours old, or the office tracker restarted): run /office again for a fresh link.";
         return;
       }
       setTimeout(connect, delay);

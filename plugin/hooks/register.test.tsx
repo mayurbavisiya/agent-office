@@ -28,6 +28,8 @@ type World = {
   shutdown?: number
   /** status POST /event answers (default 404) */
   event?: number
+  /** the tracker's Unix socket file exists; 'stale' = it exists but nothing listens on it */
+  socket?: true | 'stale'
   /** what ui.panes says of the pane's seat (default placed) */
   placed?: boolean
 }
@@ -41,6 +43,8 @@ function world(on: On, w: World) {
   let probes = 0
   let hellos = 0
   const tickets: { headers: Record<string, string> }[] = []
+  /** the socketPath of every request, in order (undefined = loopback TCP) */
+  const vias: (string | undefined)[] = []
 
   const clock = mock.clock(on)
   mock.env(on, { AGENT_OFFICE_DIR: DIR, HOME: '/home/u' })
@@ -76,7 +80,7 @@ function world(on: On, w: World) {
     return { deny: 'ENOENT: no such file' }
   })
   on('fs.exists', (_, e) => ({
-    value: Boolean(w.appInstalled && e.path === '/Applications/Agent Office.app'),
+    value: Boolean((w.appInstalled && e.path === '/Applications/Agent Office.app') || (w.socket && e.path === `${DIR}/tracker.sock`)),
   }))
   on('process.run', (_, e) => {
     runs.push([...e.argv])
@@ -92,6 +96,9 @@ function world(on: On, w: World) {
   })
   on('http.fetch', async (_, e) => {
     const headers = (e.init?.headers ?? {}) as Record<string, string>
+    const via = (e.init as { socketPath?: string } | undefined)?.socketPath
+    vias.push(via)
+    if (via && w.socket === 'stale') return { deny: 'connect ECONNREFUSED tracker.sock' }
     if (e.url.includes('/hello?nonce=')) {
       // a current tracker proves it knows TOKEN; one with another token (401 on /state) can't;
       // anything that is not a tracker has no /hello. Peeks at the next /state answer.
@@ -139,6 +146,7 @@ function world(on: On, w: World) {
     clock,
     probes: () => probes,
     hellos: () => hellos,
+    vias,
     tickets,
     /** the person closes the pane: the engine lists it no more */
     closePane: () => {
@@ -185,6 +193,29 @@ test('/office starts the tracker when none answers', async ($, on) => {
   expect(w.opened).toEqual(['agent-office'])
   expect(text).toContain(`http://127.0.0.1:${PORT}/?ticket=${TICKET}`)
   expect(text).toMatch(/started/i)
+})
+
+test('/office talks to the tracker over its Unix socket when it has one', async ($, on) => {
+  const w = world(on, { state: [ours()], socket: true })
+  const text = await office($)
+  expect(text).toContain(`/?ticket=${TICKET}`)
+  expect(w.vias.length).toBeGreaterThan(2)
+  expect(w.vias.every(v => v === `${DIR}/tracker.sock`)).toBe(true)
+})
+
+test('/office falls back to loopback (behind the proof) when the socket file is stale', async ($, on) => {
+  const w = world(on, { state: [ours()], socket: 'stale' })
+  const text = await office($)
+  expect(text).toContain(`/?ticket=${TICKET}`)
+  expect(w.vias.some(v => v === undefined)).toBe(true)
+})
+
+test('a listener without /hello gets no token when a socket file exists, even with a live pid file', async ($, on) => {
+  const w = world(on, { state: [{ status: 404, text: 'not found' }], socket: 'stale' })
+  await office($)
+  expect(w.probes()).toBe(0)
+  expect(w.events.length).toBe(0)
+  expect(w.runs.some(r => r[0] === 'kill')).toBe(false)
 })
 
 test('/office costs no tokens: its reply is display-only and the model gets no context', async ($, on) => {

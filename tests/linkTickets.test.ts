@@ -7,7 +7,10 @@ import { createServer } from 'node:net';
 import { createServer as createHttp } from 'node:http';
 import WebSocket from 'ws';
 import { OfficeStore } from '../src/core/store.js';
-import { startEventServer, TICKET_MS } from '../src/server/eventServer.js';
+import { startEventServer, KEY_MS, TICKET_MS } from '../src/server/eventServer.js';
+import { mkdtempSync, statSync, existsSync } from 'node:fs';
+import { join } from 'node:path';
+import { request as httpRequest } from 'node:http';
 import { provesToken } from '../src/main/portTakeover.js';
 
 const TOKEN = 'tok-links';
@@ -27,11 +30,24 @@ function freePort(): Promise<number> {
   });
 }
 
-async function boot() {
+async function boot(socketPath?: string) {
   const port = await freePort();
-  const srv = await startEventServer({ port, token: TOKEN, store: new OfficeStore(), staticDir: tmpdir() });
+  const srv = await startEventServer({ port, token: TOKEN, store: new OfficeStore(), staticDir: tmpdir(), socketPath });
   closers.push(() => srv.close());
-  return { port, base: `http://127.0.0.1:${port}` };
+  return { port, base: `http://127.0.0.1:${port}`, srv };
+}
+
+/** Opens the live socket; resolves the first message, or the HTTP status it was refused with. */
+function live(port: number, opts: { protocols?: string[]; query?: string; origin?: string }): Promise<string | number> {
+  return new Promise((res) => {
+    const ws = new WebSocket(`ws://127.0.0.1:${port}/ws${opts.query ?? ''}`, opts.protocols ?? [], opts.origin ? { origin: opts.origin } : {});
+    ws.once('message', (d) => {
+      res(String(d));
+      ws.close();
+    });
+    ws.once('unexpected-response', (_r, resp) => res(resp.statusCode ?? 0));
+    ws.once('error', () => res(0));
+  });
 }
 
 const ticket = async (base: string, token = TOKEN) =>
@@ -129,5 +145,65 @@ describe('/hello: proving the token without sending it', () => {
     closers.push(() => new Promise<void>((res) => squatter.close(() => res())));
     expect(await provesToken({ port, token: TOKEN }, 1000)).toBe(false);
     expect(seen).toEqual([undefined]);
+  });
+});
+
+describe('read-only keys and the live socket', () => {
+  it('a key stops working after KEY_MS', async () => {
+    const { base } = await boot();
+    const t = ((await (await ticket(base)).json()) as { ticket: string }).ticket;
+    const key = ((await (await redeem(base, t)).json()) as { key: string }).key;
+    expect((await state(base, key)).status).toBe(200);
+    const now = Date.now();
+    vi.spyOn(Date, 'now').mockReturnValue(now + KEY_MS + 1);
+    expect((await state(base, key)).status).toBe(401);
+    expect((await state(base, TOKEN)).status).toBe(200); // the token itself does not expire
+    vi.restoreAllMocks();
+  });
+
+  it('takes the secret as a subprotocol (out of the URL), and still as ?token=', async () => {
+    const { port } = await boot();
+    expect(JSON.parse((await live(port, { protocols: ['agent-office', TOKEN] })) as string).type).toBe('snapshot');
+    expect(JSON.parse((await live(port, { query: `?token=${TOKEN}` })) as string).type).toBe('snapshot');
+    expect(await live(port, { protocols: ['agent-office', 'wrong'] })).toBe(401);
+    expect(await live(port, {})).toBe(401);
+  });
+
+  it('refuses a page from another origin even with the right secret', async () => {
+    const { port } = await boot();
+    expect(await live(port, { protocols: ['agent-office', TOKEN], origin: 'https://evil.example' })).toBe(403);
+    expect(await live(port, { protocols: ['agent-office', TOKEN], origin: `http://localhost:${port + 1}` })).toBe(403);
+    expect(typeof (await live(port, { protocols: ['agent-office', TOKEN], origin: `http://127.0.0.1:${port}` }))).toBe('string');
+  });
+});
+
+describe('the Unix socket listener', () => {
+  // a short path: Unix socket paths are limited to about 100 bytes
+  const sockDir = () => mkdtempSync('/tmp/ao-s-');
+  const over = (sock: string, path: string, headers: Record<string, string> = {}) =>
+    new Promise<number>((res, rej) => {
+      const r = httpRequest({ socketPath: sock, path, headers }, (resp) => {
+        resp.resume();
+        res(resp.statusCode ?? 0);
+      });
+      r.on('error', rej);
+      r.end();
+    });
+
+  it('serves the same endpoints, owner-only, and is removed on close', async () => {
+    const sock = join(sockDir(), 'tracker.sock');
+    const { srv } = await boot(sock);
+    await vi.waitFor(() => expect(existsSync(sock)).toBe(true));
+    await vi.waitFor(() => expect(statSync(sock).mode & 0o077).toBe(0));
+    expect(await over(sock, '/state', { 'X-Agent-Office-Token': TOKEN })).toBe(200);
+    expect(await over(sock, '/state', { 'X-Agent-Office-Token': 'wrong' })).toBe(401);
+    await srv.close();
+    closers.length = 0;
+    expect(existsSync(sock)).toBe(false);
+  });
+
+  it('a socket path that cannot be made does not stop the tracker', async () => {
+    const { base } = await boot(`/nonexistent-dir-${Date.now()}/tracker.sock`);
+    expect((await state(base, TOKEN)).status).toBe(200);
   });
 });

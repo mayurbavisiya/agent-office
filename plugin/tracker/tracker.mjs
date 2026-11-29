@@ -3763,7 +3763,7 @@ var require_websocket_server = __commonJS({
 });
 
 // src/tracker/main.ts
-import { rmSync, writeFileSync as writeFileSync3 } from "node:fs";
+import { rmSync as rmSync2, writeFileSync as writeFileSync3 } from "node:fs";
 import { homedir as homedir2 } from "node:os";
 import { dirname as dirname2, join as join7 } from "node:path";
 import { fileURLToPath as fileURLToPath2 } from "node:url";
@@ -3835,6 +3835,7 @@ function claudeDir(env = process.env) {
 
 // src/server/eventServer.ts
 import { createServer } from "node:http";
+import { chmodSync as chmodSync2, rmSync } from "node:fs";
 
 // src/core/usage.ts
 import { mkdirSync as mkdirSync2, readdirSync, readFileSync as readFileSync2, renameSync, statSync, writeFileSync as writeFileSync2 } from "node:fs";
@@ -4166,6 +4167,8 @@ var proofFor = (token, nonce) => createHash("sha256").update(`agent-office-proof
 var TICKET_MS = 12e4;
 var MAX_TICKETS = 16;
 var MAX_KEYS = 32;
+var KEY_MS = 12 * 60 * 60 * 1e3;
+var WS_PROTOCOL = "agent-office";
 function reply(res, status, body = "", headers = {}) {
   res.writeHead(status, { "Cache-Control": "no-store", ...headers });
   res.end(body);
@@ -4178,9 +4181,14 @@ function startEventServer(opts) {
   const startedAt = Date.now();
   const tickets = /* @__PURE__ */ new Map();
   const keys = [];
-  const readOk = (given2) => tokenOk(given2, token) || typeof given2 === "string" && given2.length > 0 && keys.some((k) => tokenOk(given2, k));
+  const readOk = (given2) => {
+    if (tokenOk(given2, token)) return true;
+    if (typeof given2 !== "string" || !given2) return false;
+    const now = Date.now();
+    return keys.some((k) => k.exp > now && tokenOk(given2, k.key));
+  };
   const root = resolve(opts.staticDir);
-  const wss = new import_websocket_server.default({ noServer: true });
+  const wss = new import_websocket_server.default({ noServer: true, handleProtocols: (offered) => offered.has(WS_PROTOCOL) ? WS_PROTOCOL : false });
   const clients = /* @__PURE__ */ new Set();
   let boundPort = port;
   const send = (ws, msg) => {
@@ -4303,7 +4311,9 @@ function startEventServer(opts) {
       if (typeof ticket === "string") tickets.delete(ticket);
       if (exp === void 0 || exp <= Date.now()) return reply(res, 401, "ticket expired or already used: run /office again");
       const key = randomBytes2(32).toString("base64url");
-      keys.push(key);
+      const now = Date.now();
+      for (let i = keys.length - 1; i >= 0; i--) if (keys[i].exp <= now) keys.splice(i, 1);
+      keys.push({ key, exp: now + KEY_MS });
       if (keys.length > MAX_KEYS) keys.shift();
       reply(res, 200, JSON.stringify({ key }), { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
     });
@@ -4334,7 +4344,7 @@ function startEventServer(opts) {
       reply(res, 404, "not found");
     }
   }
-  const server = createServer((req, res) => {
+  const handler = (req, res) => {
     try {
       const url = new URL(req.url ?? "/", `http://${HOST}`);
       if (url.pathname === "/event") {
@@ -4365,7 +4375,8 @@ function startEventServer(opts) {
     } catch {
       if (!res.headersSent) reply(res, 400, "bad request");
     }
-  });
+  };
+  const server = createServer(handler);
   server.on("clientError", (_e, socket) => socket.destroy());
   server.on("upgrade", (req, socket, head) => {
     let url;
@@ -4380,7 +4391,15 @@ function startEventServer(opts) {
       socket.destroy();
       return;
     }
-    if (!readOk(url.searchParams.get("token"))) {
+    const origin = req.headers.origin;
+    if (origin !== void 0 && origin !== `http://127.0.0.1:${boundPort}` && origin !== `http://localhost:${boundPort}`) {
+      socket.write("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
+      socket.destroy();
+      return;
+    }
+    const offered = String(req.headers["sec-websocket-protocol"] ?? "").split(",").map((p) => p.trim());
+    const viaProtocol = offered[0] === WS_PROTOCOL ? offered[1] : void 0;
+    if (!readOk(viaProtocol) && !readOk(url.searchParams.get("token"))) {
       socket.write("HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n");
       socket.destroy();
       return;
@@ -4401,6 +4420,24 @@ function startEventServer(opts) {
       server.on("error", () => void 0);
       const actual = server.address().port;
       boundPort = actual;
+      let local;
+      const sock = opts.socketPath;
+      if (sock && process.platform !== "win32") {
+        try {
+          rmSync(sock, { force: true });
+          local = createServer(handler);
+          local.on("clientError", (_e, s) => s.destroy());
+          local.on("error", () => void 0);
+          local.listen(sock, () => {
+            try {
+              chmodSync2(sock, 384);
+            } catch {
+            }
+          });
+        } catch {
+          local = void 0;
+        }
+      }
       resolveStart({
         url: `http://${HOST}:${actual}`,
         clientCount: () => clients.size,
@@ -4411,6 +4448,11 @@ function startEventServer(opts) {
           for (const ws of clients) ws.terminate();
           clients.clear();
           wss.close();
+          if (local) {
+            local.close();
+            local.closeAllConnections();
+            if (sock) rmSync(sock, { force: true });
+          }
           server.close(() => done());
           server.closeAllConnections();
         })
@@ -5695,7 +5737,7 @@ async function startApp(opts = {}) {
   const rescanTimer = setInterval(rescan, opts.rescanMs ?? 3e3);
   let server;
   try {
-    server = await startEventServer({ port, token, store, staticDir: opts.staticDir ?? defaultStaticDir(), version: opts.version, startedBy: opts.startedBy, onShutdown: opts.onShutdown, usage });
+    server = await startEventServer({ port, token, store, staticDir: opts.staticDir ?? defaultStaticDir(), version: opts.version, startedBy: opts.startedBy, onShutdown: opts.onShutdown, usage, socketPath: opts.configDir !== void 0 ? join5(opts.configDir, "tracker.sock") : void 0 });
   } catch (err) {
     clearInterval(tick);
     clearInterval(rescanTimer);
@@ -5744,7 +5786,7 @@ function makeLogger(dir2) {
 }
 
 // src/tracker/main.ts
-var version = true ? "0.1.10" : "0.0.0";
+var version = true ? "0.1.11" : "0.0.0";
 function flag(name) {
   const i = process.argv.indexOf(`--${name}`);
   return i >= 0 ? process.argv[i + 1] : void 0;
@@ -5774,7 +5816,7 @@ var stop = (why) => {
   stopping = true;
   log("exiting:", why);
   try {
-    rmSync(pidFile, { force: true });
+    rmSync2(pidFile, { force: true });
   } catch {
   }
   void app.close().finally(() => process.exit(0));

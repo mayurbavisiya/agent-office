@@ -1,5 +1,5 @@
 // Persisted window state (~/.agent-office/window.json). Pure Node fs: no Electron imports, so it is unit-testable.
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 
 export type WindowState = { x?: number; y?: number; width: number; height: number; opacity: number; alwaysOnTop: boolean; compact: boolean };
@@ -32,6 +32,7 @@ export function loadWindowState(file: string): WindowState {
 }
 
 export function saveWindowState(file: string, s: WindowState): void {
-  mkdirSync(dirname(file), { recursive: true });
-  writeFileSync(file, JSON.stringify(s, null, 2) + '\n');
+  mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+  writeFileSync(file, JSON.stringify(s, null, 2) + '\n', { mode: 0o600 });
+  chmodSync(file, 0o600); // a file from an older version was world-readable
 }

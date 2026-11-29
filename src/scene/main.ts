@@ -262,7 +262,11 @@ document.addEventListener('keydown', (e) => {
 let delay = 500;
 function connect(): void {
   const proto = location.protocol === 'https:' ? 'wss' : 'ws';
-  const ws = new WebSocket(`${proto}://${location.host}/ws?token=${encodeURIComponent(token)}`);
+  // the token or key rides as a subprotocol, not in the URL
+  // (a hand-edited token with characters a subprotocol can't hold falls back to the query)
+  const ws = /^[A-Za-z0-9._~-]+$/.test(token)
+    ? new WebSocket(`${proto}://${location.host}/ws`, ['agent-office', token])
+    : new WebSocket(`${proto}://${location.host}/ws?token=${encodeURIComponent(token)}`);
   ws.onopen = () => {
     delay = 500;
     conn.hidden = true;
@@ -299,7 +303,7 @@ function connect(): void {
           } catch {
             /* nothing kept */
           }
-          conn.textContent = 'Signed out (the office tracker restarted): run /office again for a fresh link.';
+          conn.textContent = 'Signed out (the link is over 12 hours old, or the office tracker restarted): run /office again for a fresh link.';
           return;
         }
         setTimeout(connect, delay);

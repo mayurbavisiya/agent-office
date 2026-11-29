@@ -171,6 +171,10 @@ every field as optional and tolerate garbage.
   in that turn. Since 0.1.10 the link carries a one-time ticket (`POST /ticket`, good once for 2
   minutes), never the token: the page trades it at `POST /redeem` for a read-only key kept in that
   tab's sessionStorage and drops it from the address bar, so a copy in the transcript is worthless.
+- Since 0.1.11 the tracker also listens on `tracker.sock` (Unix socket, 0600, in the 0700 office
+  folder). forward.sh uses `curl --unix-socket` and the mod passes `socketPath` to `$.http.fetch`
+  whenever the file exists ("redirects stay on it; no proxy" per the engine docs). With a socket file
+  present the forwarder never falls back to the TCP port; the mod falls back only behind /hello.
 - Before sending the token, the mod and the desktop app call `GET /hello?nonce=…`: the tracker answers
   sha256("agent-office-proof:<token>:<nonce>"), so a stranger holding the port gets nothing. A tracker
   from before /hello is trusted only when `tracker.pid` names a live process of this user (`kill -0`).

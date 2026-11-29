@@ -1,4 +1,5 @@
-import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
+import { chmodSync, rmSync } from 'node:fs';
 import { DAY_RE, localDay, totalTokens, type UsageSummary } from '../core/usage.js';
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { readFile, stat } from 'node:fs/promises';
@@ -39,6 +40,10 @@ export const proofFor = (token: string, nonce: string): string => createHash('sh
 export const TICKET_MS = 120_000;
 const MAX_TICKETS = 16;
 const MAX_KEYS = 32;
+/** A browser tab's read-only key stops working this long after its ticket was redeemed. */
+export const KEY_MS = 12 * 60 * 60 * 1000;
+/** The live socket's subprotocol: the page offers `[WS_PROTOCOL, <token or key>]`, keeping the secret out of the URL. */
+export const WS_PROTOCOL = 'agent-office';
 
 function reply(res: ServerResponse, status: number, body = '', headers: Record<string, string> = {}): void {
   res.writeHead(status, { 'Cache-Control': 'no-store', ...headers });
@@ -51,7 +56,7 @@ export type EventServer = { url: string; clientCount(): number; close(): Promise
 /** What the server needs from the usage ledger (src/core/usage.ts). */
 export type UsageSource = { summary(from: string, to: string): UsageSummary; scanning: boolean };
 
-export function startEventServer(opts: { port: number; token: string; store: OfficeStore; staticDir: string; version?: string; startedBy?: StartedBy; onShutdown?: () => void; usage?: UsageSource }): Promise<EventServer> {
+export function startEventServer(opts: { port: number; token: string; store: OfficeStore; staticDir: string; version?: string; startedBy?: StartedBy; onShutdown?: () => void; usage?: UsageSource; socketPath?: string }): Promise<EventServer> {
   const { port, token, store } = opts;
   const version = opts.version ?? '0.0.0';
   const startedBy: StartedBy = opts.startedBy ?? 'app';
@@ -62,10 +67,15 @@ export function startEventServer(opts: { port: number; token: string; store: Off
   // One-time tickets (for links that may end up in a transcript) and the read-only keys they buy.
   // Both live in memory only: a restart voids them, so an old link or tab just asks for /office again.
   const tickets = new Map<string, number>();
-  const keys: string[] = [];
-  const readOk = (given: unknown): boolean => tokenOk(given, token) || (typeof given === 'string' && given.length > 0 && keys.some((k) => tokenOk(given, k)));
+  const keys: { key: string; exp: number }[] = [];
+  const readOk = (given: unknown): boolean => {
+    if (tokenOk(given, token)) return true;
+    if (typeof given !== 'string' || !given) return false;
+    const now = Date.now();
+    return keys.some((k) => k.exp > now && tokenOk(given, k.key));
+  };
   const root = resolve(opts.staticDir);
-  const wss = new WebSocketServer({ noServer: true });
+  const wss = new WebSocketServer({ noServer: true, handleProtocols: (offered) => (offered.has(WS_PROTOCOL) ? WS_PROTOCOL : false) });
   const clients = new Set<WebSocket>();
   let boundPort = port;
 
@@ -214,7 +224,9 @@ export function startEventServer(opts: { port: number; token: string; store: Off
       if (typeof ticket === 'string') tickets.delete(ticket);
       if (exp === undefined || exp <= Date.now()) return reply(res, 401, 'ticket expired or already used: run /office again');
       const key = randomBytes(32).toString('base64url');
-      keys.push(key);
+      const now = Date.now();
+      for (let i = keys.length - 1; i >= 0; i--) if (keys[i]!.exp <= now) keys.splice(i, 1);
+      keys.push({ key, exp: now + KEY_MS });
       if (keys.length > MAX_KEYS) keys.shift();
       reply(res, 200, JSON.stringify({ key }), { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
     });
@@ -249,7 +261,7 @@ export function startEventServer(opts: { port: number; token: string; store: Off
     }
   }
 
-  const server = createServer((req, res) => {
+  const handler = (req: IncomingMessage, res: ServerResponse): void => {
     try {
       const url = new URL(req.url ?? '/', `http://${HOST}`);
       if (url.pathname === '/event') {
@@ -280,7 +292,8 @@ export function startEventServer(opts: { port: number; token: string; store: Off
     } catch {
       if (!res.headersSent) reply(res, 400, 'bad request');
     }
-  });
+  };
+  const server = createServer(handler);
   server.on('clientError', (_e, socket) => socket.destroy());
 
   server.on('upgrade', (req, socket, head) => {
@@ -296,7 +309,17 @@ export function startEventServer(opts: { port: number; token: string; store: Off
       socket.destroy();
       return;
     }
-    if (!readOk(url.searchParams.get('token'))) {
+    // a browser always sends Origin: only the office page itself may open the live socket
+    const origin = req.headers.origin;
+    if (origin !== undefined && origin !== `http://127.0.0.1:${boundPort}` && origin !== `http://localhost:${boundPort}`) {
+      socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+    // the secret comes as the second subprotocol (out of the URL); ?token= still works for other clients
+    const offered = String(req.headers['sec-websocket-protocol'] ?? '').split(',').map((p) => p.trim());
+    const viaProtocol = offered[0] === WS_PROTOCOL ? offered[1] : undefined;
+    if (!readOk(viaProtocol) && !readOk(url.searchParams.get('token'))) {
       socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
       socket.destroy();
       return;
@@ -318,6 +341,28 @@ export function startEventServer(opts: { port: number; token: string; store: Off
       server.on('error', () => undefined);
       const actual = (server.address() as { port: number }).port;
       boundPort = actual;
+      // A second listener on a Unix socket in the owner-only config folder: the hook forwarder and the
+      // /office mod use it, so no proxy setting and no other program on the port can get in between.
+      // Only now, holding the port, do we know no other tracker owns the socket file.
+      let local: Server | undefined;
+      const sock = opts.socketPath;
+      if (sock && process.platform !== 'win32') {
+        try {
+          rmSync(sock, { force: true });
+          local = createServer(handler);
+          local.on('clientError', (_e, s) => s.destroy());
+          local.on('error', () => undefined);
+          local.listen(sock, () => {
+            try {
+              chmodSync(sock, 0o600);
+            } catch {
+              /* the folder is owner-only already */
+            }
+          });
+        } catch {
+          local = undefined;
+        }
+      }
       resolveStart({
         url: `http://${HOST}:${actual}`,
         clientCount: () => clients.size,
@@ -329,6 +374,11 @@ export function startEventServer(opts: { port: number; token: string; store: Off
             for (const ws of clients) ws.terminate();
             clients.clear();
             wss.close();
+            if (local) {
+              local.close();
+              local.closeAllConnections();
+              if (sock) rmSync(sock, { force: true });
+            }
             server.close(() => done());
             server.closeAllConnections();
           }),

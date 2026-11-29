@@ -1,4 +1,4 @@
-import { describe, it, expect, afterEach } from 'vitest';
+import { describe, it, expect, afterEach, vi } from 'vitest';
 import { chmodSync, existsSync, mkdtempSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -170,6 +170,42 @@ describe('forward.sh', () => {
     expect(r).toMatchObject({ code: 0, out: '', err: '' });
     expect(seen).toEqual([]);
     expect(Object.keys(store.snapshot().sessions)).toContain('S1');
+  });
+
+  it('uses the tracker socket when there is one, and never the TCP port then', async () => {
+    const home = mkdtempSync('/tmp/ao-h-'); // short: Unix socket paths are limited to about 100 bytes
+    mkdirSync(join(home, '.agent-office'));
+    const sock = join(home, '.agent-office', 'tracker.sock');
+    const store = new OfficeStore();
+    const tcpPort = await freePort();
+    const srv = await startEventServer({ port: tcpPort, token: TOKEN, store, staticDir: tmpdir(), socketPath: sock });
+    closers.push(() => srv.close());
+    await vi.waitFor(() => expect(existsSync(sock)).toBe(true));
+    // the config names a port where a stranger listens: with a socket file it must get nothing
+    const hits: string[] = [];
+    const squatter = createServer((s) => {
+      hits.push('hit');
+      s.destroy();
+    });
+    await new Promise<void>((res) => squatter.listen(0, '127.0.0.1', res));
+    closers.push(() => new Promise<void>((res) => squatter.close(() => res())));
+    const port = (squatter.address() as { port: number }).port;
+    writeFileSync(join(home, '.agent-office', 'config.json'), JSON.stringify({ port, token: TOKEN }));
+    writeFileSync(join(home, '.agent-office', 'tracker.pid'), String(process.pid));
+    const r = await run(home, JSON.stringify(ev()));
+    expect(r).toMatchObject({ code: 0, out: '', err: '' });
+    expect(Object.keys(store.snapshot().sessions)).toContain('S1');
+    expect(hits).toEqual([]);
+
+    // a stale socket file (tracker crashed) with a stale-but-live pid: still nothing to the port
+    await srv.close();
+    closers.shift();
+    const crashed = spawn(process.execPath, ['-e', "require('net').createServer().listen(process.argv[1], () => process.kill(process.pid, 'SIGKILL'))", sock]);
+    await new Promise((res) => crashed.on('close', res));
+    expect(existsSync(sock)).toBe(true);
+    const r2 = await run(home, JSON.stringify(ev({ session_id: 'S2' })));
+    expect(r2).toMatchObject({ code: 0, out: '', err: '' });
+    expect(hits).toEqual([]);
   });
 
   it('ignores a ~/.curlrc (which could add a proxy or another host)', async () => {
