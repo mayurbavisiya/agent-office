@@ -1,6 +1,33 @@
+<div align="center">
+
 # Agent Office
 
-Agent Office shows every running Claude Code session as a room in a small pixel office. Each room has a boss (the main agent) and pixel people (the subagents). It runs as a Claude Code plugin, and there is an optional desktop app too.
+<p align="center">
+<strong>See what every Claude Code session and subagent is doing, and what it costs, at a glance.</strong><br>
+A plugin for Claude Code
+</p>
+
+[![Version](https://img.shields.io/github/package-json/v/mayurbavisiya/agent-office)](CHANGELOG.md)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
+[![Stars](https://img.shields.io/github/stars/mayurbavisiya/agent-office?style=flat)](https://github.com/mayurbavisiya/agent-office/stargazers)
+[![No telemetry](https://img.shields.io/badge/telemetry-none-brightgreen)](#privacy)
+
+</div>
+
+[![Four Claude Code sessions shown as rooms in a pixel office, with subagents walking in, working and handing off](docs/media/office.gif)](docs/media/office.gif)
+
+<p align="center"><em>The office running the built-in demo sessions.</em></p>
+
+When you run several Claude Code sessions at once, you can't tell which one is working, which one is stuck, and which one is waiting for you without clicking through every terminal. And nothing shows what all of it is costing. Agent Office puts every session on one screen: each session is a room, the main agent sits at the lead desk, and each subagent is a pixel person who walks in, works and hands off.
+
+- **One room per session.** Every running Claude Code session, with a person for each subagent and the task it was given.
+- **"Your turn" alerts.** A session waiting on a permission prompt, a question or your reply lights up, and the browser tab counts them.
+- **Slow, stuck or looping.** A long test run shows as running, not stuck. An agent that has gone quiet, or keeps repeating the same tool call, is flagged.
+- **Tokens and estimated cost.** Totals for today, this week, this month or any date range, with a per-day, per-model table.
+- **One command.** Type `/office` in Claude Code. It opens a panel beside the chat and prints a link to the animated office in your browser.
+- **Stays on your machine.** No telemetry, no account. Everything runs on `127.0.0.1`.
+
+It runs as a Claude Code plugin. There is an optional desktop app too.
 
 ## Quick start
 
@@ -113,6 +140,20 @@ npm run demo        # fake sessions (see Demo mode)
 
 Set `AGENT_OFFICE_DEBUG=1` to log to stdout. Toolchain notes are in `docs/dev-notes.md`, and notes on Claude Code's hooks, logs and session registry are in `docs/hook-notes.md`.
 
+## Contributing
+
+Bug reports, ideas and pull requests are welcome.
+
+- **Report a bug or ask for a feature:** [open an issue](https://github.com/mayurbavisiya/agent-office/issues/new/choose).
+- **Send a change:** read the [contribution guide](CONTRIBUTING.md) first. It covers setup, tests and how releases are built.
+- **Report a security problem:** follow the [security policy](SECURITY.md). Please don't open a public issue for it.
+
+If Agent Office is useful to you, [star the repository](https://github.com/mayurbavisiya/agent-office) to help other developers find it.
+
+## Documentation
+
+[Changelog](CHANGELOG.md) · [Contribution guide](CONTRIBUTING.md) · [Security policy](SECURITY.md) · [Code of conduct](CODE_OF_CONDUCT.md) · [Development notes](docs/dev-notes.md) · [Notes on Claude Code's hooks and logs](docs/hook-notes.md)
+
 ## License
 
-MIT. See [LICENSE](LICENSE).
+[MIT](LICENSE) © Mayur Bavisia
