@@ -107,6 +107,34 @@ export function formatReply(o: { port: number; ticket?: string; started: boolean
   return lines.join('\n')
 }
 
+/** One plan limit window, as POST /limits takes it. */
+export type Limit = { kind: string; percentUsed: number; resetsAt?: string }
+
+/**
+ * What `$.session.usage()` / `session.measure` gave as `rateLimits`, shaped for POST /limits: at most
+ * 8 windows, each with a kind of [a-z0-9_]{1,40}, a percent from 0 to 1000 and an optional reset time
+ * (ISO). The same rules as the tracker's own check (src/core/limits.ts); anything else is dropped.
+ */
+export function cleanLimits(raw: unknown): Limit[] {
+  if (!Array.isArray(raw)) return []
+  const out: Limit[] = []
+  for (const item of raw) {
+    if (out.length >= 8) break
+    if (!isRecord(item)) continue
+    const { kind, percentUsed, resetsAt } = item
+    if (typeof kind !== 'string' || !/^[a-z0-9_]{1,40}$/.test(kind)) continue
+    if (typeof percentUsed !== 'number' || !Number.isFinite(percentUsed) || percentUsed < 0 || percentUsed > 1000) continue
+    const l: Limit = { kind, percentUsed }
+    if (resetsAt !== undefined) {
+      const t = typeof resetsAt === 'string' ? Date.parse(resetsAt) : Number.NaN
+      if (!Number.isFinite(t)) continue
+      l.resetsAt = new Date(t).toISOString()
+    }
+    out.push(l)
+  }
+  return out
+}
+
 export const MESSAGES = {
   nodeMissing: 'Agent Office needs Node.js 20 or newer — install it from nodejs.org, then run /office again.',
   foreignPort: (port: number) =>

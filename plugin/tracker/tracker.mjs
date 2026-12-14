@@ -4143,8 +4143,53 @@ var import_subprotocol = __toESM(require_subprotocol(), 1);
 var import_websocket = __toESM(require_websocket(), 1);
 var import_websocket_server = __toESM(require_websocket_server(), 1);
 
+// src/core/limits.ts
+var MAX_LIMITS = 8;
+var KIND_RE = /^[a-z0-9_]{1,40}$/;
+var MAX_KINDS = 32;
+var DAY_MS = 24 * 60 * 60 * 1e3;
+function cleanLimits(raw) {
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  for (const item of raw) {
+    if (out.length >= MAX_LIMITS) break;
+    if (typeof item !== "object" || item === null) continue;
+    const { kind, percentUsed, resetsAt } = item;
+    if (typeof kind !== "string" || !KIND_RE.test(kind)) continue;
+    if (typeof percentUsed !== "number" || !Number.isFinite(percentUsed) || percentUsed < 0 || percentUsed > 1e3) continue;
+    const l = { kind, percentUsed };
+    if (resetsAt !== void 0) {
+      const t = typeof resetsAt === "string" ? Date.parse(resetsAt) : Number.NaN;
+      if (!Number.isFinite(t)) continue;
+      l.resetsAt = new Date(t).toISOString();
+    }
+    out.push(l);
+  }
+  return out;
+}
+var ORDER = ["five_hour", "seven_day"];
+var rank = (k) => {
+  const i = ORDER.indexOf(k);
+  return i === -1 ? ORDER.length : i;
+};
+var LimitsBook = class {
+  byKind = /* @__PURE__ */ new Map();
+  put(limits, at) {
+    for (const l of limits) {
+      this.byKind.delete(l.kind);
+      this.byKind.set(l.kind, { ...l, at });
+    }
+    while (this.byKind.size > MAX_KINDS) this.byKind.delete(this.byKind.keys().next().value);
+  }
+  /** Current readings: five_hour, seven_day, then the rest by name. Reset windows and day-old undated readings are left out. */
+  list(now) {
+    return [...this.byKind.values()].filter((l) => l.resetsAt !== void 0 ? Date.parse(l.resetsAt) > now : now - l.at <= DAY_MS).sort((a, b) => rank(a.kind) - rank(b.kind) || (a.kind < b.kind ? -1 : a.kind > b.kind ? 1 : 0));
+  }
+};
+
 // src/server/eventServer.ts
 var MAX_BODY = 1024 * 1024;
+var MAX_LIMITS_BODY = 4 * 1024;
 var BROADCAST_MS = 50;
 var HOST = "127.0.0.1";
 var MIME = {
@@ -4175,6 +4220,7 @@ function reply(res, status, body = "", headers = {}) {
 }
 function startEventServer(opts) {
   const { port, token, store } = opts;
+  const limits = opts.limits ?? new LimitsBook();
   const version2 = opts.version ?? "0.0.0";
   const startedBy2 = opts.startedBy ?? "app";
   let seq = 0;
@@ -4257,9 +4303,56 @@ function startEventServer(opts) {
       reply(res, 204);
     });
   }
+  function handleLimitsPost(req, res) {
+    if (!tokenOk(req.headers["x-agent-office-token"], token)) {
+      reply(res, 401, "unauthorized");
+      req.resume();
+      return;
+    }
+    const declared = Number(req.headers["content-length"]);
+    if (Number.isFinite(declared) && declared > MAX_LIMITS_BODY) {
+      reply(res, 413, "payload too large", { Connection: "close" });
+      req.resume();
+      return;
+    }
+    const chunks = [];
+    let size = 0;
+    let rejected = false;
+    req.on("data", (c) => {
+      if (rejected) return;
+      size += c.length;
+      if (size > MAX_LIMITS_BODY) {
+        rejected = true;
+        chunks.length = 0;
+        reply(res, 413, "payload too large", { Connection: "close" });
+        return;
+      }
+      chunks.push(c);
+    });
+    req.on("error", () => void 0);
+    req.on("end", () => {
+      if (rejected) return;
+      let parsed;
+      try {
+        parsed = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+      } catch {
+        reply(res, 400, "malformed json");
+        return;
+      }
+      const items = typeof parsed === "object" && parsed !== null && !Array.isArray(parsed) ? cleanLimits(parsed.limits) : [];
+      if (items.length === 0) return reply(res, 400, "no valid limits");
+      limits.put(items, Date.now());
+      reply(res, 204);
+    });
+  }
+  function handleLimitsGet(req, res) {
+    if (!readOk(req.headers["x-agent-office-token"])) return reply(res, 401, "unauthorized");
+    const now = Date.now();
+    reply(res, 200, JSON.stringify({ limits: limits.list(now), now }), { "Content-Type": "application/json; charset=utf-8" });
+  }
   function handleState(req, res) {
     if (!readOk(req.headers["x-agent-office-token"])) return reply(res, 401, "unauthorized");
-    const body = { version: version2, startedBy: startedBy2, startedAt, seq, state: store.snapshot() };
+    const body = { version: version2, startedBy: startedBy2, startedAt, seq, state: store.snapshot(), limits: limits.list(Date.now()) };
     if (opts.usage && !opts.usage.scanning) {
       const day = localDay(Date.now());
       const t = opts.usage.summary(day, day).total;
@@ -4362,6 +4455,14 @@ function startEventServer(opts) {
       if (url.pathname === "/redeem") {
         if (req.method !== "POST") return reply(res, 405, "method not allowed", { Allow: "POST" });
         return handleRedeem(req, res);
+      }
+      if (url.pathname === "/limits") {
+        if (req.method === "POST") return handleLimitsPost(req, res);
+        if (req.method !== "GET" && req.method !== "HEAD") {
+          req.resume();
+          return reply(res, 405, "method not allowed", { Allow: "GET, POST" });
+        }
+        return handleLimitsGet(req, res);
       }
       if (req.method !== "GET" && req.method !== "HEAD") return reply(res, 405, "method not allowed");
       if (url.pathname === "/hello") {
@@ -5786,7 +5887,7 @@ function makeLogger(dir2) {
 }
 
 // src/tracker/main.ts
-var version = true ? "0.1.11" : "0.0.0";
+var version = true ? "0.1.12" : "0.0.0";
 function flag(name) {
   const i = process.argv.indexOf(`--${name}`);
   return i >= 0 ? process.argv[i + 1] : void 0;

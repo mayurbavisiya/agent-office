@@ -685,12 +685,12 @@ var shade = (hex, k) => {
 function hairMarkup(o, hy) {
   const r = RIG.head;
   const c = o.hair;
-  const cap = `<path d="M ${-r} ${hy} A ${r} ${r} 0 0 1 ${r} ${hy - 1} L ${r * 0.2} ${hy - r * 0.45} L ${-r * 0.6} ${hy + r * 0.55} Z" fill="${c}"/>`;
+  const cap2 = `<path d="M ${-r} ${hy} A ${r} ${r} 0 0 1 ${r} ${hy - 1} L ${r * 0.2} ${hy - r * 0.45} L ${-r * 0.6} ${hy + r * 0.55} Z" fill="${c}"/>`;
   switch (o.hairStyle) {
     case "long":
-      return { back: `<rect x="${-r - 0.5}" y="${hy - 2}" width="${r * 0.95}" height="${r * 1.7}" rx="2" fill="${c}"/>`, front: cap };
+      return { back: `<rect x="${-r - 0.5}" y="${hy - 2}" width="${r * 0.95}" height="${r * 1.7}" rx="2" fill="${c}"/>`, front: cap2 };
     case "bun":
-      return { back: `<circle cx="${-r * 0.8}" cy="${hy - r * 0.75}" r="3.6" fill="${c}"/>`, front: cap };
+      return { back: `<circle cx="${-r * 0.8}" cy="${hy - r * 0.75}" r="3.6" fill="${c}"/>`, front: cap2 };
     case "bald":
       return { back: "", front: `<ellipse cx="${-r * 0.78}" cy="${hy + 0.5}" rx="2" ry="3.6" fill="${c}"/>` };
     case "curly": {
@@ -699,7 +699,7 @@ function hairMarkup(o, hy) {
     }
     case "short":
     default:
-      return { back: "", front: cap };
+      return { back: "", front: cap2 };
   }
 }
 function personMarkup(o, mood = "focus", scale = 1) {
@@ -2117,6 +2117,172 @@ var UsageBar = class {
   }
 };
 
+// src/scene/limitsBar.ts
+var MIN = 6e4;
+var HOUR = 60 * MIN;
+var DAY = 24 * HOUR;
+var BASE_LABELS = /* @__PURE__ */ new Map([
+  ["five_hour", "5-hour"],
+  ["seven_day", "Week"],
+  ["spend_limit", "Spend limit"]
+]);
+var cap = (s) => s ? `${s[0].toUpperCase()}${s.slice(1)}` : s;
+function limitLabel(kind) {
+  const known = BASE_LABELS.get(kind);
+  if (known) return known;
+  for (const base of ["five_hour", "seven_day"]) {
+    if (kind.startsWith(`${base}_`) && kind.length > base.length + 1) return `${BASE_LABELS.get(base)} \xB7 ${cap(kind.slice(base.length + 1).replace(/_/g, " "))}`;
+  }
+  return cap(kind.replace(/_/g, " "));
+}
+function limitTone(percent) {
+  if (percent >= 100) return "over";
+  if (percent >= 90) return "high";
+  if (percent >= 75) return "warn";
+  return "ok";
+}
+function percentText(percent) {
+  return limitTone(percent) === "over" ? "limit reached" : `${Math.floor(percent)}%`;
+}
+var DAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+function resetText(resetsAt, now) {
+  const t = resetsAt === void 0 ? Number.NaN : Date.parse(resetsAt);
+  if (!Number.isFinite(t)) return "";
+  const ms = t - now;
+  if (ms < MIN) return "resets in under a minute";
+  if (ms < DAY) {
+    const mins = Math.floor(ms / MIN);
+    const h = Math.floor(mins / 60);
+    const m = mins % 60;
+    return `resets in ${h ? `${h}h${m ? ` ${m}m` : ""}` : `${m}m`}`;
+  }
+  const d = new Date(t);
+  const h12 = d.getHours() % 12 || 12;
+  return `resets ${DAYS[d.getDay()]} ${h12}:${String(d.getMinutes()).padStart(2, "0")} ${d.getHours() < 12 ? "AM" : "PM"}`;
+}
+function ageText(at, now) {
+  const ms = now - at;
+  if (ms < MIN) return "updated just now";
+  if (ms < HOUR) return `updated ${Math.floor(ms / MIN)} min ago`;
+  return `updated ${Math.floor(ms / HOUR)} h ago`;
+}
+function readingsOf(body) {
+  const list = typeof body === "object" && body !== null ? body.limits : void 0;
+  if (!Array.isArray(list)) return [];
+  const out = [];
+  for (const v of list) {
+    if (typeof v !== "object" || v === null) continue;
+    const { kind, percentUsed, resetsAt, at } = v;
+    if (typeof kind !== "string" || typeof percentUsed !== "number" || !Number.isFinite(percentUsed) || typeof at !== "number") continue;
+    out.push(typeof resetsAt === "string" ? { kind, percentUsed, resetsAt, at } : { kind, percentUsed, at });
+  }
+  return out;
+}
+var POLL_MS2 = 3e4;
+var STALE_MS = 15 * MIN;
+var STALE_NOTE = "No session has replied recently, so this may be out of date";
+var NARROW = "(max-width: 699px)";
+var LimitsBar = class {
+  constructor(el2, token2) {
+    this.el = el2;
+    this.token = token2;
+    this.groups = el2.querySelector(".l-groups");
+    this.age = el2.querySelector(".l-age");
+    this.narrow = window.matchMedia(NARROW);
+    this.narrow.addEventListener("change", () => this.paint());
+    if (typeof ResizeObserver !== "undefined") new ResizeObserver(() => this.measure()).observe(el2);
+    window.addEventListener("resize", () => this.measure());
+    setInterval(() => this.paint(), POLL_MS2);
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden) void this.load();
+    });
+    void this.load();
+  }
+  el;
+  token;
+  readings = [];
+  /** tracker clock minus ours, so "updated" compares times on one clock */
+  skew = 0;
+  timer;
+  groups;
+  age;
+  narrow;
+  measure() {
+    document.documentElement.style.setProperty("--limits-h", `${this.el.hidden ? 0 : this.el.offsetHeight}px`);
+  }
+  async load() {
+    clearTimeout(this.timer);
+    let next = POLL_MS2;
+    try {
+      const res = await fetch("/limits", { headers: { "X-Agent-Office-Token": this.token }, cache: "no-store" });
+      if (res.ok) {
+        const body = await res.json();
+        if (typeof body.now === "number") this.skew = body.now - Date.now();
+        this.readings = readingsOf(body);
+      } else {
+        this.readings = [];
+      }
+    } catch {
+      next = 5e3;
+    }
+    this.paint();
+    this.timer = setTimeout(() => void this.load(), next);
+  }
+  paint() {
+    const now = Date.now() + this.skew;
+    const shown = this.readings.filter((l) => l.resetsAt === void 0 || Date.parse(l.resetsAt) > now);
+    this.el.hidden = shown.length === 0;
+    if (shown.length > 0) {
+      this.groups.replaceChildren(...shown.map((l) => this.group(l, now)));
+      const newest = Math.max(...shown.map((l) => l.at));
+      const text = ageText(newest, now);
+      const stale = now - newest > STALE_MS;
+      this.age.textContent = text;
+      this.age.classList.toggle("stale", stale);
+      if (stale) this.age.title = STALE_NOTE;
+      else this.age.removeAttribute("title");
+      if (this.narrow.matches) this.el.title = stale ? `${text}. ${STALE_NOTE}` : text;
+      else this.el.removeAttribute("title");
+    }
+    this.measure();
+  }
+  /** One window: label, meter, percent as text, reset text. Text goes in through textContent only. */
+  group(l, now) {
+    const doc = this.el.ownerDocument;
+    const make = (tag, cls, text) => {
+      const n = doc.createElement(tag);
+      n.className = cls;
+      if (text !== void 0) n.textContent = text;
+      return n;
+    };
+    const tone = limitTone(l.percentUsed);
+    const label = limitLabel(l.kind);
+    const pct = Math.max(0, Math.min(100, l.percentUsed));
+    const g = make("div", "l-group");
+    g.dataset.tone = tone;
+    const name = make("span", "l-label");
+    if (tone === "over") {
+      const bang = make("span", "l-bang", "!");
+      bang.setAttribute("aria-hidden", "true");
+      name.append(bang);
+    }
+    name.append(label);
+    const meter = make("div", "l-meter");
+    meter.setAttribute("role", "meter");
+    meter.setAttribute("aria-valuemin", "0");
+    meter.setAttribute("aria-valuemax", "100");
+    meter.setAttribute("aria-valuenow", String(Math.round(pct)));
+    meter.setAttribute("aria-label", `${label} limit, ${Math.floor(l.percentUsed)}% used`);
+    const fill = make("div", "l-fill");
+    fill.style.width = `${pct}%`;
+    meter.append(fill);
+    g.append(name, meter, make("span", "l-pct", percentText(l.percentUsed)));
+    const reset = resetText(l.resetsAt, now);
+    if (reset) g.append(make("span", "l-reset", `\xB7 ${reset}`));
+    return g;
+  }
+};
+
 // src/scene/main.ts
 var viewport = document.getElementById("floor");
 var svg = document.getElementById("office");
@@ -2408,6 +2574,7 @@ void signIn().then((t) => {
   if (!compact) {
     usageEl.hidden = false;
     new UsageBar(usageEl, document.getElementById("usage-details"), token);
+    new LimitsBar(document.getElementById("limits"), token);
   }
   connect();
 });

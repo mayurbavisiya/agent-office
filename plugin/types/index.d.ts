@@ -36,7 +36,9 @@ export type AgentOfficeSession = {
 /** one line of tracker status, shown before the first poll answers */
 export type AgentOfficeStatus = string
 /** the last `/state` the poll read, slimmed to what the pane draws */
-export type AgentOfficeSnapshot = { seq: number; tracker?: string; state: { sessions: Record<string, AgentOfficeSession> }; today?: { cost: number; tokens: number } } | null
+/** one Claude plan limit window (5-hour, week, ...) as the tracker last heard it; `at` is the tracker's clock */
+export type AgentOfficeLimit = { kind: string; percentUsed: number; resetsAt?: string; at: number }
+export type AgentOfficeSnapshot = { seq: number; tracker?: string; state: { sessions: Record<string, AgentOfficeSession> }; today?: { cost: number; tokens: number }; limits?: AgentOfficeLimit[] } | null
 /** whether the last poll reached the tracker */
 export type AgentOfficeReach = 'unknown' | 'up' | 'down'
 /** the character whose chip was pressed: its details replace the rooms until "close" */

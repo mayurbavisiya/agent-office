@@ -32,6 +32,10 @@ type World = {
   socket?: true | 'stale'
   /** what ui.panes says of the pane's seat (default placed) */
   placed?: boolean
+  /** the rateLimits $.session.usage() answers (default none); 'deny' for an engine without it */
+  rateLimits?: unknown[] | 'deny'
+  /** status POST /limits answers (default 204) */
+  limits?: number
 }
 
 function world(on: On, w: World) {
@@ -39,6 +43,7 @@ function world(on: On, w: World) {
   const opened: string[] = []
   const posts: { url: string; headers: Record<string, string> }[] = []
   const events: { headers: Record<string, string>; body: unknown }[] = []
+  const limitPosts: { headers: Record<string, string>; body: unknown; via?: string }[] = []
   let launched = false
   let probes = 0
   let hellos = 0
@@ -50,6 +55,12 @@ function world(on: On, w: World) {
   mock.env(on, { AGENT_OFFICE_DIR: DIR, HOME: '/home/u' })
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('command.register', (_, e) => ({ value: { command: e.name } }))
+  on('session.usage', () =>
+    w.rateLimits === 'deny'
+      ? { deny: 'session.usage is not available' }
+      : { value: { startedAt: 0, context: { window: 200_000 }, rateLimits: (w.rateLimits ?? []) as never } },
+  )
+  on('session.measure', (_, e) => ({ changed: e.changed }))
   let closed = false
   on('ui.open', (_, e) => {
     opened.push(e.id)
@@ -125,6 +136,11 @@ function world(on: On, w: World) {
       const status = w.event ?? 404
       return { value: { status, ok: status < 300, headers: {}, text: '' } }
     }
+    if (e.url.endsWith('/limits')) {
+      limitPosts.push({ headers, body: JSON.parse(String(e.init?.body ?? 'null')), via })
+      const status = w.limits ?? 204
+      return { value: { status, ok: status < 300, headers: {}, text: '' } }
+    }
     if (e.url.endsWith('/shutdown')) {
       posts.push({ url: e.url, headers })
       const status = w.shutdown ?? 202
@@ -143,6 +159,7 @@ function world(on: On, w: World) {
     opened,
     posts,
     events,
+    limitPosts,
     clock,
     probes: () => probes,
     hellos: () => hellos,
@@ -585,4 +602,105 @@ test('/office keeps an old tracker that will not stop for the update', async ($,
   )
   expect(text).toContain(`/?ticket=${TICKET}`)
   expect(clockMs).toBeLessThanOrEqual(4500)
+})
+
+// ---- plan limits: the mod reports the session's rate-limit windows; the pane shows the tracker's ----
+
+const FIVE = { kind: 'five_hour', percentUsed: 34, resetsAt: '2026-12-14T21:00:00.000Z' }
+const WEEK = { kind: 'seven_day', percentUsed: 61, resetsAt: '2026-12-17T09:00:00.000Z' }
+const measure = (rateLimits: unknown[], changed: ('context' | 'rateLimits' | 'cost')[]) =>
+  ({ context: { window: 200_000 }, rateLimits: rateLimits as never, changed })
+
+test('session.measure sends moved rate limits to the running tracker, with the token, over its socket', async ($, on) => {
+  const w = world(on, { state: [ours()], socket: true })
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  const r = await $.session.measure(measure([FIVE, WEEK, { kind: 'Bad Kind', percentUsed: 1 }], ['rateLimits']))
+  expect(r.changed).toEqual(['rateLimits'])
+  expect(w.limitPosts.length).toBe(1)
+  expect(w.limitPosts[0]?.headers['X-Agent-Office-Token']).toBe(TOKEN)
+  expect(w.limitPosts[0]?.via).toBe(`${DIR}/tracker.sock`)
+  expect(w.limitPosts[0]?.body).toEqual({ limits: [FIVE, WEEK] })
+  expect(w.runs.length).toBe(0)
+})
+
+test('session.measure sends nothing when the limits did not move, or there are none', async ($, on) => {
+  const w = world(on, { state: [ours()] })
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  expect((await $.session.measure(measure([FIVE], ['context']))).changed).toEqual(['context'])
+  await $.session.measure(measure([], ['rateLimits']))
+  expect(w.limitPosts.length).toBe(0)
+})
+
+test('with no tracker running, a measure starts nothing, sends nothing and does not throw', async ($, on) => {
+  const w = world(on, { state: ['refused'] })
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  const r = await $.session.measure(measure([FIVE], ['rateLimits']))
+  expect(r.changed).toEqual(['rateLimits'])
+  expect(w.runs.length).toBe(0)
+  expect(w.limitPosts.length).toBe(0)
+})
+
+test('a tracker that refuses the limits does not break the hook', async ($, on) => {
+  const w = world(on, { state: [ours()], limits: 404 })
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  const r = await $.session.measure(measure([FIVE], ['rateLimits']))
+  expect(r.changed).toEqual(['rateLimits'])
+  expect(w.limitPosts.length).toBe(1)
+})
+
+test('session start and /office send the session\'s current reading', async ($, on) => {
+  const w = world(on, { state: [ours()], rateLimits: [FIVE, WEEK] })
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  expect(w.limitPosts.length).toBe(1)
+  expect(w.limitPosts[0]?.body).toEqual({ limits: [FIVE, WEEK] })
+  await office($)
+  expect(w.limitPosts.length).toBe(3) // office() starts the session again, then /office sends
+  expect(w.limitPosts.every(p => p.headers['X-Agent-Office-Token'] === TOKEN)).toBe(true)
+})
+
+test('an engine without $.session.usage still opens the office', async ($, on) => {
+  const w = world(on, { state: [ours()], rateLimits: 'deny' })
+  const text = await office($)
+  expect(text).toContain(`/?ticket=${TICKET}`)
+  expect(w.limitPosts.length).toBe(0)
+})
+
+test('the pane shows the plan limits line under the rooms, bright with a ▲ at 90%', async ($, on) => {
+  const at = Date.now()
+  const calm = [{ ...FIVE, resetsAt: undefined, at }, { ...WEEK, resetsAt: undefined, at }]
+  const hot = [{ ...FIVE, percentUsed: 92, resetsAt: undefined, at }]
+  const w = world(on, {
+    state: [
+      ours({ seq: 2, state: TWO, limits: calm }),
+      ours({ seq: 2, state: TWO, limits: calm }),
+      ours({ seq: 2, state: TWO, limits: hot }),
+    ],
+  })
+  await office($)
+  for (const surface of ['terminal', 'desktop'] as const) {
+    const ui = await mountPane($, surface)
+    const line = await ui.find({ type: 'Text', text: /^limits · / })
+    expect(line?.text).toBe('limits · 5-hour 34% · week 61%')
+    expect(line?.props.dimColor).toBe(true)
+    await ui.unmount()
+  }
+  await w.clock.advance(1000) // the next poll: the same seq, but the limits moved
+  const ui = await mountPane($, 'terminal')
+  const line = await ui.find({ type: 'Text', text: /limits · / })
+  expect(line?.text).toBe('▲ limits · 5-hour 92%')
+  expect(line?.props.dimColor).toBeFalsy()
+  await ui.unmount()
+})
+
+test('the limits line takes a row of an inline pane', async ($, on) => {
+  const at = Date.now()
+  world(on, { state: [ours({ seq: 2, state: TWO, usage: { today: { cost: 1, tokens: 10 } }, limits: [{ ...FIVE, resetsAt: undefined, at }] })] })
+  await office($)
+  for (const [cols, rows] of [[60, 6], [60, 8], [120, 8], [40, 40]] as const) {
+    const ui = await mountPane($, 'terminal', cols, rows)
+    const raster = await ui.find({ type: 'Raster', key: 'office' })
+    const used = (raster ? Number(raster.props.rows) : 1) + 2 + 2 // chips, today, limits
+    expect(used).toBeLessThanOrEqual(rows)
+    await ui.unmount()
+  }
 })

@@ -6,9 +6,12 @@ import { readFile, stat } from 'node:fs/promises';
 import { extname, join, resolve, sep } from 'node:path';
 import { WebSocketServer, WebSocket } from 'ws';
 import type { OfficeStore } from '../core/store.js';
+import { cleanLimits, LimitsBook } from '../core/limits.js';
 import type { HookEvent, OfficeEvent, ServerMessage } from '../shared/types.js';
 
 const MAX_BODY = 1024 * 1024;
+/** POST /limits: a handful of short readings */
+const MAX_LIMITS_BODY = 4 * 1024;
 /** store changes within this window go out as one message (latest state, every event in order) */
 export const BROADCAST_MS = 50;
 const HOST = '127.0.0.1';
@@ -56,8 +59,10 @@ export type EventServer = { url: string; clientCount(): number; close(): Promise
 /** What the server needs from the usage ledger (src/core/usage.ts). */
 export type UsageSource = { summary(from: string, to: string): UsageSummary; scanning: boolean };
 
-export function startEventServer(opts: { port: number; token: string; store: OfficeStore; staticDir: string; version?: string; startedBy?: StartedBy; onShutdown?: () => void; usage?: UsageSource; socketPath?: string }): Promise<EventServer> {
+export function startEventServer(opts: { port: number; token: string; store: OfficeStore; staticDir: string; version?: string; startedBy?: StartedBy; onShutdown?: () => void; usage?: UsageSource; socketPath?: string; limits?: LimitsBook }): Promise<EventServer> {
   const { port, token, store } = opts;
+  /** the plan limits the sessions report (memory only) */
+  const limits = opts.limits ?? new LimitsBook();
   const version = opts.version ?? '0.0.0';
   const startedBy: StartedBy = opts.startedBy ?? 'app';
   /** bumped on every store change, whether or not a client is listening */
@@ -150,13 +155,71 @@ export function startEventServer(opts: { port: number; token: string; store: Off
   }
 
   /**
-   * `GET /state` (token in `X-Agent-Office-Token`): `{ version, startedBy, startedAt, seq, state, usage? }`;
-   * `usage.today` is today's cost and tokens across every session, once the first log read is done.
+   * `POST /limits` (full token, like /event) with `{ "limits": [{ kind, percentUsed, resetsAt? }] }`:
+   * a session's latest plan limit readings. Bad items are dropped; 400 when none is left. 204 otherwise.
+   */
+  function handleLimitsPost(req: IncomingMessage, res: ServerResponse): void {
+    if (!tokenOk(req.headers['x-agent-office-token'], token)) {
+      reply(res, 401, 'unauthorized');
+      req.resume();
+      return;
+    }
+    const declared = Number(req.headers['content-length']);
+    if (Number.isFinite(declared) && declared > MAX_LIMITS_BODY) {
+      reply(res, 413, 'payload too large', { Connection: 'close' });
+      req.resume();
+      return;
+    }
+    const chunks: Buffer[] = [];
+    let size = 0;
+    let rejected = false;
+    req.on('data', (c: Buffer) => {
+      if (rejected) return;
+      size += c.length;
+      if (size > MAX_LIMITS_BODY) {
+        rejected = true;
+        chunks.length = 0;
+        reply(res, 413, 'payload too large', { Connection: 'close' });
+        return;
+      }
+      chunks.push(c);
+    });
+    req.on('error', () => undefined);
+    req.on('end', () => {
+      if (rejected) return;
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      } catch {
+        reply(res, 400, 'malformed json');
+        return;
+      }
+      const items = typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed) ? cleanLimits((parsed as { limits?: unknown }).limits) : [];
+      if (items.length === 0) return reply(res, 400, 'no valid limits');
+      limits.put(items, Date.now());
+      reply(res, 204);
+    });
+  }
+
+  /**
+   * `GET /limits` (token or read-only key): `{ limits, now }`, the current plan limit readings
+   * (five_hour, seven_day, then the rest) and the tracker's clock, which their `at` is on.
+   */
+  function handleLimitsGet(req: IncomingMessage, res: ServerResponse): void {
+    if (!readOk(req.headers['x-agent-office-token'])) return reply(res, 401, 'unauthorized');
+    const now = Date.now();
+    reply(res, 200, JSON.stringify({ limits: limits.list(now), now }), { 'Content-Type': 'application/json; charset=utf-8' });
+  }
+
+  /**
+   * `GET /state` (token in `X-Agent-Office-Token`): `{ version, startedBy, startedAt, seq, state, usage?, limits }`;
+   * `usage.today` is today's cost and tokens across every session, once the first log read is done;
+   * `limits` is what `GET /limits` answers.
    * `seq` restarts at 0 with each run, so a reader keys "changed" on `version` + `startedAt` + `seq`.
    */
   function handleState(req: IncomingMessage, res: ServerResponse): void {
     if (!readOk(req.headers['x-agent-office-token'])) return reply(res, 401, 'unauthorized');
-    const body: Record<string, unknown> = { version, startedBy, startedAt, seq, state: store.snapshot() };
+    const body: Record<string, unknown> = { version, startedBy, startedAt, seq, state: store.snapshot(), limits: limits.list(Date.now()) };
     if (opts.usage && !opts.usage.scanning) {
       const day = localDay(Date.now());
       const t = opts.usage.summary(day, day).total;
@@ -279,6 +342,14 @@ export function startEventServer(opts: { port: number; token: string; store: Off
       if (url.pathname === '/redeem') {
         if (req.method !== 'POST') return reply(res, 405, 'method not allowed', { Allow: 'POST' });
         return handleRedeem(req, res);
+      }
+      if (url.pathname === '/limits') {
+        if (req.method === 'POST') return handleLimitsPost(req, res);
+        if (req.method !== 'GET' && req.method !== 'HEAD') {
+          req.resume();
+          return reply(res, 405, 'method not allowed', { Allow: 'GET, POST' });
+        }
+        return handleLimitsGet(req, res);
       }
       if (req.method !== 'GET' && req.method !== 'HEAD') return reply(res, 405, 'method not allowed');
       if (url.pathname === '/hello') {

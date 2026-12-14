@@ -46,7 +46,9 @@ export type PxSession = {
 };
 export type PxState = { sessions: Record<string, PxSession> };
 /** `tracker`: which tracker run answered (`<version>@<startedAt>`), so a restart that resets `seq` still reads as new. */
-export type Snapshot = { seq: number; tracker?: string; state: PxState; today?: { cost: number; tokens: number } };
+/** One plan limit window as the tracker last heard it (`at`: the tracker's clock, ms). */
+export type PxLimit = { kind: string; percentUsed: number; resetsAt?: string; at: number };
+export type Snapshot = { seq: number; tracker?: string; state: PxState; today?: { cost: number; tokens: number }; limits?: PxLimit[] };
 
 export type AnimEvent = { kind: 'spawn' | 'handoff' | 'exit'; sessionId: string; agentId: string };
 /** An animation in flight: the event, the frame it began on, the walker's colour and desk slot. */
@@ -256,6 +258,17 @@ export function parseSnapshot(body: unknown): Snapshot | null {
   const snap: Snapshot = { seq: num(body.seq), tracker: `${version}@${num(body.startedAt)}`, state: { sessions } };
   const today = isRec(body.usage) && isRec(body.usage.today) ? body.usage.today : undefined;
   if (today) snap.today = { cost: num(today.cost), tokens: num(today.tokens) };
+  if (Array.isArray(body.limits)) {
+    const limits: PxLimit[] = [];
+    for (const v of body.limits.slice(0, 32)) {
+      if (!isRec(v) || typeof v.kind !== 'string' || !/^[a-z0-9_]{1,40}$/.test(v.kind)) continue;
+      if (typeof v.percentUsed !== 'number' || !Number.isFinite(v.percentUsed) || typeof v.at !== 'number') continue;
+      const l: PxLimit = { kind: v.kind, percentUsed: v.percentUsed, at: v.at };
+      if (typeof v.resetsAt === 'string') l.resetsAt = v.resetsAt;
+      limits.push(l);
+    }
+    snap.limits = limits;
+  }
   return snap;
 }
 
@@ -266,6 +279,53 @@ export function todayLine(today: Snapshot['today']): string {
   const tok = t >= 1e9 ? `${(t / 1e9).toFixed(2)}B` : t >= 1e7 ? `${(t / 1e6).toFixed(1)}M` : t >= 1e6 ? `${(t / 1e6).toFixed(2)}M` : t >= 1e3 ? `${(t / 1e3).toFixed(1)}k` : String(Math.round(t));
   const cost = today.cost.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
   return `today · ~$${cost} est. · ${tok} tokens across all sessions`;
+}
+
+// ---- plan limits: copies of src/scene/limitsBar.ts's labels and reset texts (tests/limitsBar.test.ts compares them) ----
+
+const LIMIT_BASES: [string, string][] = [['five_hour', '5-hour'], ['seven_day', 'Week'], ['spend_limit', 'Spend limit']];
+const capFirst = (s: string) => (s ? `${s[0]!.toUpperCase()}${s.slice(1)}` : s);
+
+function limitLabel(kind: string): string {
+  const known = LIMIT_BASES.find(([k]) => k === kind);
+  if (known) return known[1];
+  for (const [base, label] of LIMIT_BASES.slice(0, 2)) {
+    if (kind.startsWith(`${base}_`) && kind.length > base.length + 1) return `${label} · ${capFirst(kind.slice(base.length + 1).replace(/_/g, ' '))}`;
+  }
+  return capFirst(kind.replace(/_/g, ' '));
+}
+
+const WEEKDAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+
+function limitReset(resetsAt: string | undefined, now: number): string {
+  const t = resetsAt === undefined ? Number.NaN : Date.parse(resetsAt);
+  if (!Number.isFinite(t)) return '';
+  const ms = t - now;
+  if (ms < 60_000) return 'resets in under a minute';
+  if (ms < 86_400_000) {
+    const mins = Math.floor(ms / 60_000);
+    const h = Math.floor(mins / 60);
+    const m = mins % 60;
+    return `resets in ${h ? `${h}h${m ? ` ${m}m` : ''}` : `${m}m`}`;
+  }
+  const d = new Date(t);
+  return `resets ${WEEKDAYS[d.getDay()]} ${d.getHours() % 12 || 12}:${String(d.getMinutes()).padStart(2, '0')} ${d.getHours() < 12 ? 'AM' : 'PM'}`;
+}
+
+/**
+ * "limits · 5-hour 34% (resets in 2h 14m) · week 61% (resets Thu 9:00 AM)", or '' with none.
+ * Starts with "▲ " when a window is at 90% or more (the pane then draws it bright, not dim).
+ */
+export function limitsLine(limits: PxLimit[] | undefined, now: number): string {
+  if (!limits || limits.length === 0) return '';
+  const parts = limits.map(l => {
+    const label = limitLabel(l.kind);
+    const pct = l.percentUsed >= 100 ? 'limit reached' : `${Math.floor(l.percentUsed)}%`;
+    const reset = limitReset(l.resetsAt, now);
+    return `${label[0]!.toLowerCase()}${label.slice(1)} ${pct}${reset ? ` (${reset})` : ''}`;
+  });
+  const alert = limits.some(l => l.percentUsed >= 90);
+  return `${alert ? '▲ ' : ''}limits · ${parts.join(' · ')}`;
 }
 
 // ---- diffs and animations ----

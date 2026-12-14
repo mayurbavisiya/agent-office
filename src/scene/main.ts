@@ -13,6 +13,7 @@ import type { OfficeState } from '../shared/types.js';
 import { animStats, planAnimations, ROOM_FADED_EVENT, runAnimations } from './animator.js';
 import { roomTitle } from './layout.js';
 import { UsageBar } from './usageBar.js';
+import { LimitsBar } from './limitsBar.js';
 
 const viewport = document.getElementById('floor') as HTMLElement;
 const svg = document.getElementById('office') as unknown as SVGSVGElement;
@@ -348,6 +349,8 @@ void signIn().then((t) => {
   if (!compact) {
     usageEl.hidden = false;
     new UsageBar(usageEl, document.getElementById('usage-details') as HTMLElement, token);
+    // plan limits under it: hidden until a session has reported one
+    new LimitsBar(document.getElementById('limits') as HTMLElement, token);
   }
   connect();
 });

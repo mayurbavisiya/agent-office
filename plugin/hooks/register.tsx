@@ -4,7 +4,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register, Timer } from 'claude-code'
 
-import { MESSAGES, classifyHello, classifyProbe, formatReply, needsEventCheck, newNonce, parseConfig, parseTicket, proofFor, type Hello } from '../mod/office'
+import { MESSAGES, classifyHello, classifyProbe, cleanLimits, formatReply, needsEventCheck, newNonce, parseConfig, parseTicket, proofFor, type Hello } from '../mod/office'
 import type { OfficeConfig, Probe } from '../mod/office'
 import {
   chipsOf,
@@ -15,6 +15,7 @@ import {
   isAnimLive,
   isMoving,
   layoutPanel,
+  limitsLine,
   parseSnapshot,
   todayLine,
   renderFrame,
@@ -251,6 +252,42 @@ async function shutdown($: Engine, cfg: OfficeConfig): Promise<number> {
   return got === 'timeout' ? 0 : got
 }
 
+/**
+ * POST /limits: this session's plan limit readings (`rateLimits` from $.session.usage() or
+ * session.measure), shaped by cleanLimits. Only to a tracker that is already running and has proven
+ * it knows the token; never starts one. Every failure is swallowed: this runs inside hooks.
+ */
+async function sendLimits($: Engine, raw: unknown): Promise<void> {
+  try {
+    const limits = cleanLimits(raw)
+    if (limits.length === 0) return
+    const cfg = cfgCache ?? (await readConfig($, `${await officeDir($)}/config.json`))
+    if (!cfg || (await trusted($, cfg)) !== 'proven') return
+    const sent = call($, `http://127.0.0.1:${cfg.port}/limits`, {
+      method: 'POST',
+      headers: { 'X-Agent-Office-Token': cfg.token, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ limits }),
+    }).then(
+      () => undefined,
+      () => {
+        trustedPort = undefined
+      },
+    )
+    await bounded($, sent)
+  } catch {
+    // a missing tracker or a failed send is fine: the next reading tries again
+  }
+}
+
+/** Sends the session's current reading, from $.session.usage() (absent on an older engine). */
+async function sendCurrentLimits($: Engine): Promise<void> {
+  try {
+    await sendLimits($, (await $.session.usage()).rateLimits)
+  } catch {
+    // no $.session.usage here
+  }
+}
+
 /** Calls `check` until it answers or WAIT_MS have passed, POLL_MS apart. */
 async function poll<T>($: Engine, check: () => Promise<T | undefined>): Promise<T | undefined> {
   const end = (await now($)) + WAIT_MS
@@ -340,6 +377,7 @@ async function openOffice($: Engine): Promise<string> {
   await $.ui.open({ id: PANE, title: TITLE }).catch(() => undefined)
   cfgCache = cfg
   ensurePoll($)
+  await sendCurrentLimits($)
   await pollOnce($)
   const t = await ticket($, cfg)
   const reply = formatReply({ port: cfg.port, ...(t ? { ticket: t } : {}), started, appInstalled })
@@ -437,7 +475,11 @@ async function pollOnce($: Engine): Promise<void> {
       const wrote = await update($, reach, () => r).then(() => true, () => false)
       lastReach = wrote ? r : undefined
     }
-    const key = snap ? `${snap.tracker ?? ''}#${snap.seq}#${snap.today?.cost.toFixed(2) ?? ''}` : undefined
+    // the limits (and, while there are any, the minute, so "resets in" moves on) count as a change too
+    const limitsKey = snap?.limits?.length
+      ? `${JSON.stringify(snap.limits.map(l => [l.kind, l.percentUsed, l.resetsAt]))}#${Math.floor((await now($)) / 60_000)}`
+      : ''
+    const key = snap ? `${snap.tracker ?? ''}#${snap.seq}#${snap.today?.cost.toFixed(2) ?? ''}#${limitsKey}` : undefined
     if (snap && key !== lastKey) {
       const wrote = await update($, snapshot, () => snap).then(() => true, () => false)
       if (wrote) {
@@ -499,6 +541,14 @@ export const register: Register = on => {
         argumentHint: '[stop]',
       })
       .catch(() => undefined)
+    const out = await next(e)
+    // a fresh tracker gets a reading without waiting for a window to move
+    await sendCurrentLimits($)
+    return out
+  })
+
+  on('session.measure', async ($, e, next) => {
+    if (e.changed.includes('rateLimits') && e.rateLimits.length > 0) await sendLimits($, e.rateLimits)
     return next(e)
   })
 
@@ -575,6 +625,7 @@ export const register: Register = on => {
       )
     }
 
+    const limits = limitsLine(snap.limits, await now($))
     if (e.surface !== 'terminal') {
       // no Raster here: a text list of rooms, every room, with its chips
       mounted = null
@@ -586,14 +637,15 @@ export const register: Register = on => {
           ))}
           {chipRow(chipsOf(all), cols)}
           {snap.today && <Text dimColor>{todayLine(snap.today)}</Text>}
+          {limits && <Text dimColor={!limits.startsWith('▲')}>{limits}</Text>}
         </Box>
       )
     }
 
     const { Raster } = $.ui.resolve(e)
     // the chips take up to CHIP_ROWS under the Raster; under 4 rows left, layoutPanel gives the summary
-    // and one row for the "today" usage line when the tracker sends it
-    const rowsGiven = Math.max(0, e.props.scroll.bodyRows - CHIP_ROWS - (snap.today ? 1 : 0))
+    // and one row each for the "today" usage line and the plan limits line when the tracker sends them
+    const rowsGiven = Math.max(0, e.props.scroll.bodyRows - CHIP_ROWS - (snap.today ? 1 : 0) - (limits ? 1 : 0))
     const model = layoutPanel(snap.state, cols, rowsGiven, anims)
     if (model.mode === 'summary') {
       mounted = null
@@ -612,6 +664,7 @@ export const register: Register = on => {
         <Raster key="office" columns={cols} rows={rows} cells={cells} />
         {chipRow(chips, cols)}
         {snap.today && <Text dimColor>{todayLine(snap.today)}</Text>}
+        {limits && <Text dimColor={!limits.startsWith('▲')}>{limits}</Text>}
       </Box>
     )
   })

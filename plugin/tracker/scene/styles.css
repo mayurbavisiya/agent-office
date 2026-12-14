@@ -211,13 +211,13 @@ details.billing .bill-note { margin-top: 3px; color: #888; }
 @keyframes visitor-tag { 0%, 100% { transform: translateY(0) } 50% { transform: translateY(-1.5px) } }
 
 /* usage bar: tokens and estimated cost across every session, above the rooms */
-:root { --usage-h: 40px; }
+:root { --usage-h: 40px; --limits-h: 0px; }
 #usage { position: absolute; top: 0; left: 0; right: 0; height: var(--usage-h); box-sizing: border-box; z-index: 6; display: flex; align-items: center; gap: 12px;
   padding: 0 12px; background: #24212d; border-bottom: 1px solid #3b3648; color: #cbd5e1; font-size: 12px; white-space: nowrap; overflow-x: auto; overflow-y: hidden; scrollbar-width: none; }
 #usage[hidden], #usage-details[hidden], .u-custom[hidden] { display: none; }
-#usage:not([hidden]) ~ #floor, #usage:not([hidden]) ~ #empty { top: var(--usage-h); }
-#usage:not([hidden]) ~ .panel { top: calc(var(--usage-h) + 12px); }
-#usage:not([hidden]) ~ #conn { top: calc(var(--usage-h) + 8px); }
+#usage:not([hidden]) ~ #floor, #usage:not([hidden]) ~ #empty { top: calc(var(--usage-h) + var(--limits-h)); }
+#usage:not([hidden]) ~ .panel { top: calc(var(--usage-h) + var(--limits-h) + 12px); }
+#usage:not([hidden]) ~ #conn { top: calc(var(--usage-h) + var(--limits-h) + 8px); }
 .u-ranges { display: flex; flex: none; background: #2f2b3a; border-radius: 8px; padding: 2px; }
 .u-ranges button { border: 0; background: transparent; color: #a8a3b8; font: inherit; font-weight: 600; padding: 4px 10px; border-radius: 6px; cursor: pointer; }
 .u-ranges button:hover { color: #f1f5f9; }
@@ -231,7 +231,7 @@ details.billing .bill-note { margin-top: 3px; color: #888; }
 .u-note { color: #94a3b8; font-style: italic; }
 #u-more { flex: none; margin-left: auto; border: 1px solid #4a4458; background: transparent; color: #cbd5e1; font: inherit; padding: 3px 10px; border-radius: 6px; cursor: pointer; }
 #u-more:hover, #u-more[aria-expanded="true"] { background: #2f2b3a; color: #f8fafc; }
-#usage-details { position: absolute; top: var(--usage-h); right: 12px; z-index: 7; width: min(760px, calc(100% - 24px)); max-height: calc(100% - var(--usage-h) - 24px); overflow: auto; box-sizing: border-box;
+#usage-details { position: absolute; top: calc(var(--usage-h) + var(--limits-h)); right: 12px; z-index: 7; width: min(760px, calc(100% - 24px)); max-height: calc(100% - var(--usage-h) - var(--limits-h) - 24px); overflow: auto; box-sizing: border-box;
   margin-top: 6px; padding: 12px; background: #fff; color: #222; border-radius: 12px; box-shadow: 0 6px 24px rgba(0,0,0,.35); font-size: 12px; }
 #usage-details table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
 #usage-details th { text-align: right; color: #666; font-weight: 600; padding: 4px 6px; border-bottom: 1px solid #e5e5ea; position: sticky; top: -12px; background: #fff; }
@@ -244,9 +244,34 @@ details.billing .bill-note { margin-top: 3px; color: #888; }
 #usage-details td:last-child { color: #b45309; }
 .u-fine { color: #777; margin: 8px 0 0; font-size: 11px; white-space: normal; }
 html.shell #usage { top: 18px; }
-html.shell #usage:not([hidden]) ~ #floor, html.shell #usage:not([hidden]) ~ #empty { top: calc(18px + var(--usage-h)); }
-html.shell #usage-details { top: calc(18px + var(--usage-h)); }
+html.shell #usage:not([hidden]) ~ #floor, html.shell #usage:not([hidden]) ~ #empty { top: calc(18px + var(--usage-h) + var(--limits-h)); }
+html.shell #usage-details { top: calc(18px + var(--usage-h) + var(--limits-h)); }
+html.shell #limits { top: calc(18px + var(--usage-h)); }
 @media (max-width: 720px) { .u-cache { display: none; } }
+
+/* plan limits: a second header row under the usage bar (its border is the divider). Wraps rather
+   than clips; LimitsBar sets --limits-h to its real height. Tones never rely on colour alone: the
+   percent is always written, and a full window says "limit reached" with a "!" before its name. */
+#limits { position: absolute; top: var(--usage-h); left: 0; right: 0; min-height: var(--usage-h); box-sizing: border-box; z-index: 6; display: flex; flex-wrap: wrap; align-items: center; gap: 6px 18px;
+  padding: 6px 12px; background: #24212d; border-bottom: 1px solid #3b3648; color: #cbd5e1; font-size: 12px; }
+#limits[hidden] { display: none; }
+.l-title { color: #a8a3b8; font-weight: 600; }
+.l-groups { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 18px; }
+.l-group { display: flex; align-items: center; gap: 6px; white-space: nowrap; }
+.l-label { color: #f8fafc; font-weight: 600; }
+.l-bang { display: inline-block; margin-right: 4px; padding: 0 5px; border-radius: 6px; background: #f87171; color: #1f0a0a; font-weight: 800; }
+.l-meter { width: 88px; height: 8px; flex: none; border-radius: 4px; background: #3b3648; overflow: hidden; }
+.l-fill { height: 100%; border-radius: 4px; background: #34d399; transition: width .4s ease; }
+.l-pct { color: #6ee7b7; font-weight: 600; font-variant-numeric: tabular-nums; }
+.l-reset { color: #cbd5e1; }
+.l-group[data-tone="warn"] .l-fill { background: #fbbf24; }
+.l-group[data-tone="warn"] .l-pct { color: #fbbf24; }
+.l-group[data-tone="high"] .l-fill, .l-group[data-tone="over"] .l-fill { background: #f87171; }
+.l-group[data-tone="high"] .l-pct, .l-group[data-tone="over"] .l-pct { color: #f87171; }
+.l-age { margin-left: auto; color: #94a3b8; }
+.l-age.stale { color: #fbbf24; }
+@media (max-width: 699px) { .l-age { display: none; } }
+@media (prefers-reduced-motion: reduce) { .l-fill { transition: none; } }
 @media (max-width: 520px) { .u-stats span:nth-child(3) { display: none; } #usage { gap: 8px; } }
 
 /* a subagent blocked on the person: amber task line on its name tag */

@@ -2,6 +2,11 @@
 
 Notable changes to Agent Office, newest first.
 
+## 0.1.12 (2026-12-14)
+
+- Plan limits: the browser office shows how much of your Claude plan's 5-hour and weekly windows is used, and when each resets, in a row under the usage bar. The panel in Claude shows the same on one line, marked with ▲ once a window reaches 90%.
+- Each Claude Code session with the plugin reports its readings to the local tracker, which keeps them in memory only.
+
 ## 0.1.11 (2026-11-29)
 
 Security
